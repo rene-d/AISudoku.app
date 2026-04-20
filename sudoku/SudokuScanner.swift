@@ -132,36 +132,48 @@ struct SudokuScanner: Sendable {
 
     // MARK: - Binarisation locale (Otsu par région)
 
-    /// Applique grayscale + binarisation Otsu sur une région (bande ou cellule).
-    /// Seuil calculé sur l'histogramme LOCAL → meilleur résultat pour lumière inégale.
+    /// Normalisation par le fond local puis Otsu — gère l'éclairage non uniforme.
+    /// Pipeline : grayscale → grand blur (fond) → gray/blur → Otsu.
     nonisolated private static func binarizeLocal(_ cgImage: CGImage) -> CGImage {
         let ci = CIImage(cgImage: cgImage)
         let context = CIContext(options: [.useSoftwareRenderer: false])
+        let extent = ci.extent
 
+        // 1. Niveaux de gris
         let gray = CIFilter.colorControls()
         gray.inputImage = ci
         gray.saturation = 0.0
         guard let grayOut = gray.outputImage else { return cgImage }
 
-        // Otsu adaptatif local
+        // 2. Grand blur → fond local (rayon = ½ petite dim, max 80 px)
+        // clampedToExtent() évite que le blur échantillonne du noir hors de l'image
+        // (critique pour les bandes étroites où radius ≈ hauteur/2).
+        let radius = CGFloat(min(max(min(extent.width, extent.height) / 2, 15), 80))
+        guard let blur = CIFilter(name: "CIGaussianBlur") else { return cgImage }
+        blur.setValue(grayOut.clampedToExtent(), forKey: kCIInputImageKey)
+        blur.setValue(radius,  forKey: kCIInputRadiusKey)
+        guard let bgRaw = blur.outputImage else { return cgImage }
+        let bg = bgRaw.cropped(to: extent)
+
+        // 3. gray / bg → CIDivideBlendMode = min(background/source, 1)
+        //    fond ≈ 1.0, chiffres ≈ 0.x — indépendant des variations d'éclairage
+        guard let divF = CIFilter(name: "CIDivideBlendMode") else { return cgImage }
+        divF.setValue(bg,      forKey: kCIInputImageKey)
+        divF.setValue(grayOut, forKey: "inputBackgroundImage")
+        guard let normalized = divF.outputImage else { return cgImage }
+
+        // 4. Otsu sur l'image normalisée ; fallback seuil fixe 0.85
         if let otsu = CIFilter(name: "CIColorThresholdOtsu") {
-            otsu.setValue(grayOut, forKey: kCIInputImageKey)
+            otsu.setValue(normalized, forKey: kCIInputImageKey)
             if let out = otsu.outputImage,
-               let result = context.createCGImage(out, from: grayOut.extent) {
-                return result
-            }
+               let result = context.createCGImage(out, from: extent) { return result }
         }
-
-        // Fallback : seuil à 0.40 (papier gris ~0.55, chiffres ~0.1 → sépare correctement)
         if let thresh = CIFilter(name: "CIColorThreshold") {
-            thresh.setValue(grayOut, forKey: kCIInputImageKey)
-            thresh.setValue(0.40, forKey: "inputThreshold")
+            thresh.setValue(normalized,  forKey: kCIInputImageKey)
+            thresh.setValue(Float(0.85), forKey: "inputThreshold")
             if let out = thresh.outputImage,
-               let result = context.createCGImage(out, from: grayOut.extent) {
-                return result
-            }
+               let result = context.createCGImage(out, from: extent) { return result }
         }
-
         return cgImage
     }
 

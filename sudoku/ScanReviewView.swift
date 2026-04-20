@@ -115,9 +115,9 @@ struct ScanReviewView: View {
 
     private var legend: some View {
         HStack(spacing: 12) {
-            LegendDot(color: .green.opacity(0.3), label: "Haute conf.")
-            LegendDot(color: .orange.opacity(0.3), label: "Moyenne")
-            LegendDot(color: .red.opacity(0.3), label: "Incertaine")
+            LegendDot(color: .green.opacity(0.15), label: "Haute conf.")
+            LegendDot(color: .orange.opacity(0.2), label: "Moyenne")
+            LegendDot(color: .red.opacity(0.2), label: "Incertaine")
         }
         .font(.caption2)
         .foregroundColor(.secondary)
@@ -147,11 +147,11 @@ struct ReviewCell: View {
     }
 
     private var background: Color {
-        if isSelected { return .blue.opacity(0.2) }
+        if isSelected { return .blue.opacity(0.12) }
         if value == 0 { return .white.opacity(0.7) }
-        if confidence > 0.75 { return .green.opacity(0.2) }
-        if confidence > 0.45 { return .orange.opacity(0.25) }
-        return .red.opacity(0.25)
+        if confidence > 0.75 { return .green.opacity(0.1) }
+        if confidence > 0.45 { return .orange.opacity(0.12) }
+        return .red.opacity(0.12)
     }
 }
 
