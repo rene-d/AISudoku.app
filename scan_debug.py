@@ -27,6 +27,8 @@ from PIL import Image, ImageDraw, ImageFont
 
 RECTIFIED_SIZE = 900
 INSET = 0.12
+CORNER_SHRINK = 0.035  # tire les 4 coins détectés vers le centre avant rectification
+                       # pour exclure la bordure extérieure épaisse de la grille
 OUTPUT = Path("debug_output")
 EXPORT = False  # activé par --export-png
 
@@ -121,17 +123,30 @@ def rectify_grid(cgimage, obs):
     w = Quartz.CGImageGetWidth(cgimage)
     h = Quartz.CGImageGetHeight(cgimage)
 
+    # Vision détecte le rectangle au niveau *extérieur* de la bordure épaisse de la grille.
+    # Si on rectifie tel quel, cette bordure se retrouve à l'intérieur de l'image 900×900 et
+    # contamine les cellules de bord (rangées 0/8, colonnes 0/8) — Vision échoue alors à
+    # lire les chiffres collés à la barre noire. On tire chaque coin vers le centroïde de
+    # CORNER_SHRINK pour ne rectifier que l'intérieur de la grille.
+    tl, tr = obs.topLeft(), obs.topRight()
+    bl, br = obs.bottomLeft(), obs.bottomRight()
+    cx = (tl.x + tr.x + bl.x + br.x) / 4.0
+    cy = (tl.y + tr.y + bl.y + br.y) / 4.0
+    s  = CORNER_SHRINK
+
     def v(p):
         # Vision: origin bottom-left [0,1] → CoreImage: origin bottom-left en pixels
-        return Quartz.CIVector.vectorWithX_Y_(p.x * w, p.y * h)
+        x = (p.x + (cx - p.x) * s) * w
+        y = (p.y + (cy - p.y) * s) * h
+        return Quartz.CIVector.vectorWithX_Y_(x, y)
 
     ci = Quartz.CIImage.imageWithCGImage_(cgimage)
     filt = Quartz.CIFilter.filterWithName_("CIPerspectiveCorrection")
     filt.setValue_forKey_(ci, "inputImage")
-    filt.setValue_forKey_(v(obs.topLeft()),     "inputTopLeft")
-    filt.setValue_forKey_(v(obs.topRight()),    "inputTopRight")
-    filt.setValue_forKey_(v(obs.bottomLeft()),  "inputBottomLeft")
-    filt.setValue_forKey_(v(obs.bottomRight()), "inputBottomRight")
+    filt.setValue_forKey_(v(tl), "inputTopLeft")
+    filt.setValue_forKey_(v(tr), "inputTopRight")
+    filt.setValue_forKey_(v(bl), "inputBottomLeft")
+    filt.setValue_forKey_(v(br), "inputBottomRight")
 
     corrected = filt.valueForKey_("outputImage")
     if corrected is None:
@@ -217,6 +232,72 @@ def binarize_local(cgimage):
 
 
 # ──────────────────────────────────────────────────────────────
+# 3b. Disambiguation 6 / 9
+# ──────────────────────────────────────────────────────────────
+
+def _check_6_or_9(pil_img: Image.Image, digit: int, verbose: bool = False,
+                  tag: str = "") -> int:
+    """
+    Départage 6 / 9 par position verticale des pixels d'encre dans la bounding-box
+    du chiffre lui-même (pas du crop) : on est insensible au recentrage et aux
+    bordures de grille. On ignore en plus les lignes saturées (> 60 % sombres) qui
+    sont typiquement des grid lines horizontales.
+
+    6 : boucle en bas  → plus de pixels sombres sous le milieu de la bbox du chiffre.
+    9 : boucle en haut → plus de pixels sombres au-dessus.
+
+    Décision toujours prise (on ne fait plus confiance à Vision pour ces deux
+    chiffres : il les confond).
+    """
+    if digit not in (6, 9):
+        return digit
+    gray = pil_img.convert("L")
+    w, h = gray.size
+    m = max(2, min(w, h) // 12)
+    if w <= 2 * m or h <= 2 * m:
+        return digit
+    inner = gray.crop((m, m, w - m, h - m))
+    iw, ih = inner.size
+    pixels = list(inner.get_flattened_data())
+    pmin, pmax = min(pixels), max(pixels)
+    if pmax - pmin < 40:
+        if verbose:
+            print(f"       6/9 {tag}: uniform (pmax-pmin={pmax-pmin}), keep {digit}")
+        return digit
+    thr = (pmin + pmax) / 2
+
+    # 1) y des pixels sombres, en ignorant les rangées quasi pleines (grid lines)
+    dark_ys = []
+    for y in range(ih):
+        row_dark = [x for x in range(iw) if pixels[y * iw + x] < thr]
+        if len(row_dark) >= iw * 0.6:    # ligne de grille — on saute
+            continue
+        dark_ys.extend([y] * len(row_dark))
+    if len(dark_ys) < 20:
+        if verbose:
+            print(f"       6/9 {tag}: too little ink ({len(dark_ys)}), keep {digit}")
+        return digit
+
+    # 2) bbox verticale du chiffre
+    y_min, y_max = min(dark_ys), max(dark_ys)
+    if y_max - y_min < 8:
+        if verbose:
+            print(f"       6/9 {tag}: bbox too flat, keep {digit}")
+        return digit
+    mid = (y_min + y_max) / 2
+
+    # 3) décompte haut/bas autour du MILIEU DU CHIFFRE (pas du crop)
+    dark_top = sum(1 for y in dark_ys if y < mid)
+    dark_bot = len(dark_ys) - dark_top
+    decided = 6 if dark_bot > dark_top else 9
+    if verbose:
+        flag = f"{digit}→{decided}" if decided != digit else f"keep {digit}"
+        print(f"       6/9 {tag}: bbox y=[{y_min}..{y_max}] "
+              f"top={dark_top} bot={dark_bot} → {flag}")
+    return decided
+
+
+# ──────────────────────────────────────────────────────────────
 # 4. OCR — VNRecognizeTextRequest
 #    (identique à recognizeWithVision() Swift)
 # ──────────────────────────────────────────────────────────────
@@ -253,15 +334,32 @@ def ocr_strip(cgimage, verbose: bool = False) -> list[tuple[int, int, float]]:
         for obs in req.results() or []:
             for cand in obs.topCandidates_(3):
                 s = "".join(c for c in cand.string() if c.isdigit())
+                conf = float(cand.confidence())
+                bb = obs.boundingBox()
                 if len(s) == 1 and 1 <= int(s) <= 9:
-                    bb = obs.boundingBox()
                     cx = bb.origin.x + bb.size.width / 2
                     col = min(8, max(0, int(cx * 9)))
-                    conf = float(cand.confidence())
                     if verbose:
                         print(f"       strip col≈{col} → '{s}' conf={conf:.2f}")
                     finds.append((col, int(s), conf))
                     break
+                elif len(s) >= 2:
+                    # Vision a fusionné plusieurs chiffres adjacents (ex. "82").
+                    # On répartit chaque chiffre en divisant la bbox en parts égales.
+                    if verbose:
+                        print(f"       strip multi '{cand.string()}' conf={conf:.2f} → split {len(s)}")
+                    for i, ch in enumerate(s):
+                        if not (1 <= int(ch) <= 9):
+                            continue
+                        frac = (i + 0.5) / len(s)
+                        x_frac = bb.origin.x + bb.size.width * frac
+                        col = min(8, max(0, int(x_frac * 9)))
+                        if verbose:
+                            print(f"         → col≈{col} '{ch}' conf={conf:.2f}")
+                        finds.append((col, int(ch), conf))
+                    break
+                elif verbose:
+                    print(f"       strip REJECTED '{cand.string()}' s='{s}' conf={conf:.2f}")
 
     handler = Vision.VNImageRequestHandler.alloc().initWithCGImage_options_(strip, {})
     handler.performRequests_error_([_make_request(cb)], None)
@@ -284,14 +382,17 @@ def ocr_cell(cgimage, row: int = -1, col: int = -1, verbose: bool = False) -> tu
     def cb(req, err):
         for obs in req.results() or []:
             for cand in obs.topCandidates_(3):
-                s = "".join(c for c in cand.string() if c.isdigit())
+                raw = cand.string()
+                s = "".join(c for c in raw if c.isdigit())
+                conf = float(cand.confidence())
                 if len(s) == 1 and 1 <= int(s) <= 9:
-                    conf = float(cand.confidence())
                     if verbose:
                         print(f"       cell r{row}c{col} → '{s}' conf={conf:.2f}")
                     if best[0] is None or conf > best[0][1]:
                         best[0] = (int(s), conf)
                     break
+                elif verbose:
+                    print(f"       cell r{row}c{col} REJECTED raw='{raw}' s='{s}' conf={conf:.2f}")
 
     handler = Vision.VNImageRequestHandler.alloc().initWithCGImage_options_(up, {})
     handler.performRequests_error_([_make_request(cb)], None)
@@ -340,6 +441,11 @@ def scan(image_path: str, verbose: bool = False):
 
     # ── Crops via PIL
     pil_rect = cgimage_to_pil(rect_cg)
+    # Binaire déjà normalisé sur toute la grille. On cropera directement ici
+    # pour les cellules (au lieu de re-binariser case par case) : sur les
+    # cases vides, l'Otsu local remonte le seuil et transforme la texture du
+    # papier en speckle → Vision lit « 2 » avec conf 1.00 sur rien.
+    pil_bin = cgimage_to_pil(bin_cg).convert("L")
 
     cell_h = RECTIFIED_SIZE / 9
     cell_w = RECTIFIED_SIZE / 9
@@ -360,6 +466,14 @@ def scan(image_path: str, verbose: bool = False):
         if verbose:
             print(f"  row {row}:")
         for col, digit, c in ocr_strip(strip_bin, verbose=verbose):
+            if digit in (6, 9):
+                cx = int(col * cell_w + cell_w * INSET)
+                cy = int(row * cell_h + cell_h * INSET)
+                cw2 = int(cell_w * (1 - 2 * INSET))
+                ch2 = int(cell_h * (1 - 2 * INSET))
+                digit = _check_6_or_9(
+                    pil_rect.crop((cx, cy, cx + cw2, cy + ch2)),
+                    digit, verbose=verbose, tag=f"r{row}c{col}")
             idx = row * 9 + col
             if c > conf[idx]:
                 digits[idx], conf[idx] = digit, c
@@ -379,13 +493,91 @@ def scan(image_path: str, verbose: bool = False):
             cw = int(cell_w * (1 - 2 * INSET))
             ch = int(cell_h * (1 - 2 * INSET))
             cell_pil = pil_rect.crop((x, y, x + cw, y + ch))
-            cell_cg  = pil_to_cgimage(cell_pil)
-            cell_bin = binarize_local(cell_cg)
+            cell_bin_pil = pil_bin.crop((x, y, x + cw, y + ch))
+            cell_bin = pil_to_cgimage(cell_bin_pil)
             _save(cell_bin, f"cell_r{row}c{col}.png")
 
             result = ocr_cell(cell_bin, row=row, col=col, verbose=verbose)
+            if result is None:
+                # Vision échoue parfois sur le binaire parfait (ex. 8 serrés
+                # dans la case) mais lit le grayscale. On retente.
+                result = ocr_cell(pil_to_cgimage(cell_pil),
+                                  row=row, col=col, verbose=verbose)
+            if result is None:
+                # Canevas blanc 3× autour du chiffre — Vision possède un seuil
+                # interne : un glyphe qui couvre ~50 % de son image d'entrée
+                # est rejeté comme « non-texte ». On lui en laisse ~33 % pour
+                # qu'il redétecte.
+                # On utilise cell_bin_pil directement (pas de round-trip CGImage)
+                # et on pré-scale en LANCZOS : l'antialiasing aide Vision à
+                # détecter la région texte sur une image purement binaire.
+                pad = max(cw, ch)
+                padded = Image.new("L", (cw + 2 * pad, ch + 2 * pad), 255)
+                padded.paste(cell_bin_pil, (pad, pad))
+                padded_scaled = padded.resize((280, 280), Image.LANCZOS)
+                result = ocr_cell(pil_to_cgimage(padded_scaled), row=row, col=col, verbose=verbose)
+            if result is None:
+                # Inset asymétrique : élimine uniquement la bordure de bloc
+                # épaisse du côté où elle existe (cols 3/6 à gauche, 2/5 à droite ;
+                # idem rows). Ça évite de sur-rogner le chiffre.
+                boost = 0.10
+                li = INSET + (boost if col in (3, 6) else 0)
+                ri = INSET + (boost if col in (2, 5) else 0)
+                ti = INSET + (boost if row in (3, 6) else 0)
+                bi = INSET + (boost if row in (2, 5) else 0)
+                x2 = int(col * cell_w + cell_w * li)
+                y2 = int(row * cell_h + cell_h * ti)
+                cw2 = int(cell_w * (1 - li - ri))
+                ch2 = int(cell_h * (1 - ti - bi))
+                cell2 = pil_rect.crop((x2, y2, x2 + cw2, y2 + ch2))
+                cell2_bin = pil_to_cgimage(pil_bin.crop((x2, y2, x2 + cw2, y2 + ch2)))
+                result = ocr_cell(cell2_bin, row=row, col=col, verbose=verbose)
+                if result is None:
+                    result = ocr_cell(pil_to_cgimage(cell2),
+                                      row=row, col=col, verbose=verbose)
+            if result is None:
+                # Contexte 3 colonnes en niveaux de gris : pour les chiffres en
+                # bord de bloc (ex. col 0 avec bordure inter-bloc en bas), Vision
+                # a besoin de contexte adjacent pour localiser la région texte.
+                # La bbox Vision est normalisée [0,1] sur le crop — on la reproject
+                # en colonne de grille via les coordonnées pixel réelles.
+                x_ctx    = max(0, int((col - 1) * cell_w))
+                x_ctx2   = min(RECTIFIED_SIZE, int((col + 2) * cell_w))
+                ctx_w_px = x_ctx2 - x_ctx
+                ctx_gray = pil_rect.crop((x_ctx, y, x_ctx2, y + ch))
+                ctx_gw, ctx_gh = ctx_gray.size
+                ctx_s = 280 / max(ctx_gw, ctx_gh)
+                ctx_scaled = ctx_gray.resize(
+                    (int(ctx_gw * ctx_s), int(ctx_gh * ctx_s)), Image.LANCZOS)
+                found_ctx = [None]
+
+                def _ctx_cb(req, err):
+                    for obs in req.results() or []:
+                        for cand in obs.topCandidates_(3):
+                            s = "".join(c for c in cand.string() if c.isdigit())
+                            conf_c = float(cand.confidence())
+                            if len(s) == 1 and 1 <= int(s) <= 9:
+                                bb = obs.boundingBox()
+                                cx_norm = bb.origin.x + bb.size.width / 2
+                                x_in_grid = x_ctx + cx_norm * ctx_w_px
+                                real_col  = min(8, max(0, int(x_in_grid / cell_w)))
+                                if real_col == col:
+                                    found_ctx[0] = (int(s), conf_c)
+                                    if verbose:
+                                        print(f"       ctx3col r{row}c{col} "
+                                              f"→ '{s}' conf={conf_c:.2f}")
+                            break
+
+                req_ctx = _make_request(_ctx_cb)
+                h_ctx = Vision.VNImageRequestHandler.alloc().initWithCGImage_options_(
+                    pil_to_cgimage(ctx_scaled), {})
+                h_ctx.performRequests_error_([req_ctx], None)
+                result = found_ctx[0]
+
             if result:
-                digits[idx], conf[idx] = result
+                d_fixed = _check_6_or_9(cell_pil, result[0],
+                                        verbose=verbose, tag=f"r{row}c{col}")
+                digits[idx], conf[idx] = d_fixed, result[1]
 
     n2 = sum(1 for d in digits if d > 0)
     print(f"[SCAN]   → {n2} chiffres")
