@@ -400,6 +400,53 @@ def ocr_cell(cgimage, row: int = -1, col: int = -1, verbose: bool = False) -> tu
 
 
 # ──────────────────────────────────────────────────────────────
+# 4b. Crop direct depuis l'image originale
+#     Dernier recours quand la rectification tronque le chiffre
+#     (ex. coin supérieur droit très proche du bord).
+# ──────────────────────────────────────────────────────────────
+
+def crop_cell_original(cgimage_orig, obs, row: int, col: int,
+                        img_w: int, img_h: int,
+                        inset: float = 0.0,
+                        corner_shrink: float = CORNER_SHRINK) -> Image.Image | None:
+    """
+    Retourne le crop PIL de la cellule (row,col) depuis l'image originale.
+    Applique corner_shrink pour exclure le cadre extérieur (cadre bleu magazine,
+    bordure épaisse) — identique à rectify_grid — mais sans INSET supplémentaire,
+    ce qui préserve les chiffres tronqués par la rectification+INSET.
+    """
+    tl, tr = obs.topLeft(), obs.topRight()
+    bl, br = obs.bottomLeft(), obs.bottomRight()
+    cx = (tl.x + tr.x + bl.x + br.x) / 4
+    cy = (tl.y + tr.y + bl.y + br.y) / 4
+
+    def adj(p):
+        return (p.x + (cx - p.x) * corner_shrink,
+                p.y + (cy - p.y) * corner_shrink)
+
+    tl_a, tr_a = adj(tl), adj(tr)
+    bl_a, br_a = adj(bl), adj(br)
+
+    cf = 1.0 / 9
+    ni = inset * cf
+    u0 = col * cf + ni;        u1 = (col + 1) * cf - ni
+    v0 = 1.0 - (row+1)*cf + ni; v1 = 1.0 - row*cf - ni
+
+    def interp(u, v):
+        nx = (1-u)*(1-v)*bl_a[0] + u*(1-v)*br_a[0] + (1-u)*v*tl_a[0] + u*v*tr_a[0]
+        ny = (1-u)*(1-v)*bl_a[1] + u*(1-v)*br_a[1] + (1-u)*v*tl_a[1] + u*v*tr_a[1]
+        return (nx * img_w, (1.0 - ny) * img_h)
+
+    pts = [interp(u0, v1), interp(u1, v1), interp(u1, v0), interp(u0, v0)]
+    xs = [p[0] for p in pts];  ys = [p[1] for p in pts]
+    x0 = max(0, int(min(xs)));  x1 = min(img_w, int(max(xs)) + 1)
+    y0 = max(0, int(min(ys)));  y1 = min(img_h, int(max(ys)) + 1)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return cgimage_to_pil(cgimage_orig).crop((x0, y0, x1, y1))
+
+
+# ──────────────────────────────────────────────────────────────
 # 5. Pipeline complet
 # ──────────────────────────────────────────────────────────────
 
@@ -573,6 +620,18 @@ def scan(image_path: str, verbose: bool = False):
                     pil_to_cgimage(ctx_scaled), {})
                 h_ctx.performRequests_error_([req_ctx], None)
                 result = found_ctx[0]
+
+            if result is None:
+                # Fallback image originale : crop direct sans rectification,
+                # préserve les chiffres tronqués par CIPerspectiveCorrection.
+                orig_cell = crop_cell_original(cgimage, obs, row, col, iw, ih)
+                if orig_cell is not None:
+                    s = 280 / max(orig_cell.size)
+                    orig_scaled = orig_cell.resize(
+                        (int(orig_cell.size[0] * s), int(orig_cell.size[1] * s)),
+                        Image.LANCZOS)
+                    result = ocr_cell(pil_to_cgimage(orig_scaled),
+                                      row=row, col=col, verbose=verbose)
 
             if result:
                 d_fixed = _check_6_or_9(cell_pil, result[0],
