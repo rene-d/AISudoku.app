@@ -47,10 +47,23 @@ struct ContentView: View {
     @State private var pendingImage: UIImage?
     @State private var showSourcePicker = false
     @State private var scanOutput: ScanOutput?
+    @State private var scanMessage = ""
 
     let columns = Array(repeating: GridItem(.flexible(), spacing: 0), count: 9)
 
     var body: some View {
+        // ZStack racine : le spinner est ici, au-dessus de tout (sheets inclus).
+        ZStack {
+            mainContent
+            if isProcessing {
+                ScanningOverlayView(message: scanMessage)
+            }
+        }
+    }
+
+    // MARK: - Contenu principal
+
+    private var mainContent: some View {
         ZStack {
             Image("BoatBackground")
                 .resizable()
@@ -63,21 +76,14 @@ struct ContentView: View {
                     Spacer()
 
                     Button(action: { showSourcePicker = true }) {
-                        if isProcessing {
-                            ProgressView()
-                                .padding(.horizontal, 5)
-                        } else {
-                            Image(systemName: "camera.fill")
-                                .font(.title2)
-                                .foregroundColor(.blue)
-                        }
+                        Image(systemName: "camera.fill")
+                            .font(.title2)
+                            .foregroundColor(.blue)
                     }
                     .disabled(isProcessing)
                     .confirmationDialog("Choisir une source", isPresented: $showSourcePicker) {
                         Button("Appareil Photo") { openCamera() }
-                        Button("Galerie Photos") {
-                            activeSheet = .photoLibrary
-                        }
+                        Button("Galerie Photos") { activeSheet = .photoLibrary }
                         Button("Annuler", role: .cancel) {}
                     }
 
@@ -108,9 +114,7 @@ struct ContentView: View {
                                 value: grid[index],
                                 kind: cellKind(at: index)
                             )
-                            .onTapGesture {
-                                handleCellTap(at: index)
-                            }
+                            .onTapGesture { handleCellTap(at: index) }
                         }
                     }
                     .background(Color.white.opacity(0.8))
@@ -151,14 +155,10 @@ struct ContentView: View {
         .sheet(item: $activeSheet, onDismiss: processPendingImage) { sheet in
             switch sheet {
             case .camera:
-                ImagePicker(sourceType: .camera) { image in
-                    pendingImage = image
-                }
-                .ignoresSafeArea()
+                ImagePicker(sourceType: .camera) { image in pendingImage = image }
+                    .ignoresSafeArea()
             case .photoLibrary:
-                PhotoLibraryPicker { image in
-                    pendingImage = image
-                }
+                PhotoLibraryPicker { image in pendingImage = image }
             }
         }
         .overlay {
@@ -319,7 +319,7 @@ struct ContentView: View {
     private func processImage(_ image: UIImage) {
         dbg("processImage: size=\(image.size) orient=\(image.imageOrientation.rawValue)")
 
-        let maxDimension: CGFloat = 2048
+        let maxDimension: CGFloat = 4096
         let needsResize = max(image.size.width, image.size.height) > maxDimension
         let needsOrientationFix = image.imageOrientation != .up
         dbg("needsResize=\(needsResize) needsOrientationFix=\(needsOrientationFix)")
@@ -361,10 +361,15 @@ struct ContentView: View {
 
         dbg("Starting scan task (cgImage \(cgImage.width)x\(cgImage.height))")
         isProcessing = true
+        scanMessage = "[SCAN] Analyse en cours…"
         let scanner = SudokuScanner()
         Task { @MainActor in
+            // Laisse SwiftUI rendre l'overlay avant de démarrer le scan.
+            await Task.yield()
             dbg("Scan task running, calling scanner.scan...")
-            let result = await scanner.scan(cgImage)
+            let result = await scanner.scan(cgImage) { msg in
+                scanMessage = msg
+            }
             dbg("Scan returned: \(result)")
             isProcessing = false
             switch result {
@@ -588,6 +593,52 @@ struct ImagePicker: UIViewControllerRepresentable {
             parent.didFinishPicking(nil)
             parent.dismiss()
         }
+    }
+}
+
+// MARK: - Sablier animé
+
+private struct HourglassView: View {
+    @State private var topFilled = true
+    @State private var angle: Double = 0
+
+    var body: some View {
+        Image(systemName: topFilled ? "hourglass.tophalf.filled" : "hourglass.bottomhalf.filled")
+            .font(.system(size: 56, weight: .light))
+            .foregroundStyle(.white)
+            .rotationEffect(.degrees(angle))
+            .task { await animate() }
+    }
+
+    private func animate() async {
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .milliseconds(700))
+            withAnimation(.easeInOut(duration: 0.55)) { angle += 180 }
+            try? await Task.sleep(for: .milliseconds(350))
+            topFilled.toggle()
+        }
+    }
+}
+
+private struct ScanningOverlayView: View {
+    let message: String
+
+    var body: some View {
+        Color.black.opacity(0.45)
+            .ignoresSafeArea()
+            .overlay {
+                VStack(spacing: 20) {
+                    HourglassView()
+                    Text(message.isEmpty ? "Analyse en cours…" : message)
+                        .font(.system(.subheadline, design: .monospaced))
+                        .foregroundStyle(.white)
+                        .multilineTextAlignment(.center)
+                        .animation(.easeInOut(duration: 0.2), value: message)
+                }
+                .padding(.horizontal, 28)
+                .padding(.vertical, 32)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24))
+            }
     }
 }
 
